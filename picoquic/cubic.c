@@ -25,8 +25,9 @@
 #include "cc_common.h"
 
 #define PICOQUIC_CUBIC_C 0.4
-#define PICOQUIC_CUBIC_BETA_ECN (7.0 / 8.0)
-#define PICOQUIC_CUBIC_BETA (3.0 / 4.0)
+/* Multiplicative decrease factor, for losses and ECN-CE marks alike (RFC 9438, section 4.6).
+ * Upstream picoquic uses 7/8 instead. */
+#define PICOQUIC_CUBIC_BETA 0.7
 
 typedef enum {
     picoquic_cubic_alg_slow_start = 0,
@@ -93,11 +94,11 @@ static double cubic_root(double x)
      *
      * x = (cubic_state->W_max * (1.0 - PICOQUIC_CUBIC_BETA)) / PICOQUIC_CUBIC_C
      * PICOQUIC_CUBIC_C = 0.4
-     * (1.0 - PICOQUIC_CUBIC_BETA) = 1 - 7/8 = 1/8
+     * (1.0 - PICOQUIC_CUBIC_BETA) = 1 - 0.7 = 0.3
      *
      * v > x * 8
-     * 1 > (cubic_state->W_max * (1/8) / 0.4) * 8
-     * cubic_state->W_max < 2/5
+     * 1 > (cubic_state->W_max * 0.3 / 0.4) * 8
+     * cubic_state->W_max < 1/6
      */
     while (v > x * 8) {
         v /= 8;
@@ -135,7 +136,7 @@ static void cubic_enter_avoidance(
     picoquic_cubic_state_t* cubic_state,
     uint64_t current_time)
 {
-    cubic_state->K = cubic_root(cubic_state->W_max*(1.0 - PICOQUIC_CUBIC_BETA_ECN) / PICOQUIC_CUBIC_C);
+    cubic_state->K = cubic_root(cubic_state->W_max*(1.0 - PICOQUIC_CUBIC_BETA) / PICOQUIC_CUBIC_C);
     cubic_state->alg_state = picoquic_cubic_alg_congestion_avoidance;
     cubic_state->start_of_epoch = current_time;
     cubic_state->previous_start_of_epoch = cubic_state->start_of_epoch;
@@ -164,17 +165,19 @@ static void cubic_enter_recovery(picoquic_cnx_t * cnx,
     cubic_state->previous_ssthresh = cubic_state->ssthresh;
     cubic_state->previous_cwin = path_x->cwin;
     /* Update similar to new reno, but different beta */
-    cubic_state->W_max = (double)path_x->cwin / (double)path_x->send_mtu;
-    /* Apply fast convergence */
+    double W_prior = (double)path_x->cwin / (double)path_x->send_mtu;
+    cubic_state->W_max = W_prior;
+    /* Apply fast convergence (RFC 9438, section 4.7). This only lowers W_max:
+     * the window reduction itself is always computed from the window before the event. */
     if (cubic_state->W_max < cubic_state->W_last_max) {
         cubic_state->W_last_max = cubic_state->W_max;
-        cubic_state->W_max = cubic_state->W_max * PICOQUIC_CUBIC_BETA_ECN;
+        cubic_state->W_max = cubic_state->W_max * (1.0 + PICOQUIC_CUBIC_BETA) / 2.0;
     }
     else {
         cubic_state->W_last_max = cubic_state->W_max;
     }
-    /* Compute the new ssthresh */
-    cubic_state->ssthresh = (uint64_t)(cubic_state->W_max * PICOQUIC_CUBIC_BETA_ECN * (double)path_x->send_mtu);
+    /* Compute the new ssthresh (RFC 9438, section 4.6) */
+    cubic_state->ssthresh = (uint64_t)(PICOQUIC_CUBIC_BETA * (double)path_x->cwin);
     if (cubic_state->ssthresh < PICOQUIC_CWIN_MINIMUM) {
         /* If things are that bad, fall back to slow start */
 
@@ -199,18 +202,13 @@ static void cubic_enter_recovery(picoquic_cnx_t * cnx,
         else {
             /* Enter congestion avoidance immediately */
             cubic_enter_avoidance(cubic_state, current_time);
-            /* Compute the initial window for both Reno and Cubic */
-            double W_cubic = cubic_W_cubic(cubic_state, current_time);
-            uint64_t win_cubic = (uint64_t)(W_cubic * (double)path_x->send_mtu);
+            /* K is the time needed to grow from the reduced window to W_max (RFC 9438, figure 2).
+             * With fast convergence, W_max is below W_prior, so K cannot be derived from W_max alone. */
+            cubic_state->K = cubic_root((cubic_state->W_max - PICOQUIC_CUBIC_BETA * W_prior) / PICOQUIC_CUBIC_C);
+            /* Compute the initial window for both Reno and Cubic. Since beta is larger
+             * than 1/2, the Cubic window is always larger than the Reno window. */
             cubic_state->W_reno = ((double)path_x->cwin) / 2.0;
-
-            /* The formulas that compute "W_cubic" at the beginning of congestion avoidance
-            * guarantee that "w_cubic" is larger than "w_reno" even if "fast convergence"
-            * is applied as long as "beta_cubic" is greater than
-            * (-1 + sqrt(1+4))/2, about 0.618033988749895.
-            * Since beta_cubic is set to 3/4, we do not need to compare "w_cubic" and
-            * "w_reno" to pick the largest. */
-            path_x->cwin = win_cubic;
+            path_x->cwin = cubic_state->ssthresh;
         }
     }
 }
