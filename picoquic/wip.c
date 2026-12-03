@@ -52,20 +52,34 @@ typedef enum {
     picoquic_wip_alg_congestion_avoidance
 } picoquic_wip_alg_state_t;
 
+/* The state before a window cut. It is used to undo the cut if the packets that caused it
+ * were late and not lost (RFC 9438, section 4.9.2). */
+typedef struct st_picoquic_wip_undo_t {
+    int is_valid; /* The latest cut can be undone */
+    uint64_t first_lost; /* The packet whose loss caused the cut */
+    uint64_t nb_lost; /* Losses that belong to the cut, minus those that turned out to be late */
+    picoquic_wip_alg_state_t alg_state;
+    uint64_t recovery_sequence;
+    uint64_t start_of_epoch;
+    uint64_t cwin;
+    uint64_t ssthresh;
+    double K;
+    double W_max;
+    double W_last_max;
+    double W_reno;
+} picoquic_wip_undo_t;
+
 typedef struct st_picoquic_wip_state_t {
     picoquic_wip_alg_state_t alg_state;
     uint64_t recovery_sequence;
     uint64_t start_of_epoch;
-    uint64_t previous_start_of_epoch;
-    uint64_t previous_alg_state;
-    uint64_t previous_ssthresh;
-    uint64_t previous_cwin;
     double K;
     double W_max;
     double W_last_max;
     double W_reno;
     uint64_t ssthresh;
     picoquic_min_max_rtt_t rtt_filter;
+    picoquic_wip_undo_t undo;
 } picoquic_wip_state_t;
 
 static void wip_reset(picoquic_wip_state_t* wip_state, picoquic_path_t* path_x, uint64_t current_time) {
@@ -77,10 +91,6 @@ static void wip_reset(picoquic_wip_state_t* wip_state, picoquic_path_t* path_x, 
     wip_state->W_last_max = (double)wip_state->ssthresh / (double)path_x->send_mtu;
     wip_state->W_max = wip_state->W_last_max;
     wip_state->start_of_epoch = current_time;
-    wip_state->previous_start_of_epoch = current_time;
-    wip_state->previous_alg_state = wip_state->alg_state;
-    wip_state->previous_cwin = path_x->cwin;
-    wip_state->previous_ssthresh = UINT64_MAX;
     wip_state->W_reno = PICOQUIC_CWIN_INITIAL;
     wip_state->recovery_sequence = 0;
 }
@@ -145,16 +155,61 @@ static void wip_enter_avoidance(
     wip_state->K = wip_cubic_root(wip_state->W_max*(1.0 - PICOQUIC_WIP_BETA) / PICOQUIC_WIP_C);
     wip_state->alg_state = picoquic_wip_alg_congestion_avoidance;
     wip_state->start_of_epoch = current_time;
-    wip_state->previous_start_of_epoch = wip_state->start_of_epoch;
 }
 
 /* RFC 9002 7.6.2: collapse to the minimum window, and slow start up to ssthresh. */
 static void wip_enter_persistent_congestion(picoquic_path_t* path_x, picoquic_wip_state_t* wip_state, uint64_t current_time)
 {
     path_x->cwin = PICOQUIC_CWIN_MINIMUM;
-    wip_state->previous_start_of_epoch = wip_state->start_of_epoch;
     wip_state->start_of_epoch = current_time;
     wip_state->alg_state = picoquic_wip_alg_slow_start;
+}
+
+/* Save the state before a window cut. Only a cut caused by losses can be undone. */
+static void wip_save_undo(picoquic_path_t* path_x,
+    picoquic_wip_state_t* wip_state,
+    picoquic_congestion_notification_t notification)
+{
+    picoquic_wip_undo_t* undo = &wip_state->undo;
+
+    undo->is_valid = (notification == picoquic_congestion_notification_repeat ||
+        notification == picoquic_congestion_notification_timeout);
+    undo->first_lost = 0;
+    undo->nb_lost = 0;
+    undo->alg_state = wip_state->alg_state;
+    undo->recovery_sequence = wip_state->recovery_sequence;
+    undo->start_of_epoch = wip_state->start_of_epoch;
+    undo->cwin = path_x->cwin;
+    undo->ssthresh = wip_state->ssthresh;
+    undo->K = wip_state->K;
+    undo->W_max = wip_state->W_max;
+    undo->W_last_max = wip_state->W_last_max;
+    undo->W_reno = wip_state->W_reno;
+}
+
+/* Count the losses that belong to the latest cut: the one that caused it, and later ones among
+ * the packets sent before it. An ECN mark is a real sign of congestion, so it rules out an undo. */
+static void wip_count_loss_for_undo(picoquic_wip_state_t* wip_state,
+    picoquic_congestion_notification_t notification,
+    picoquic_per_ack_state_t* ack_state)
+{
+    picoquic_wip_undo_t* undo = &wip_state->undo;
+
+    if (notification == picoquic_congestion_notification_ecn_ec ||
+        ack_state->pc != picoquic_packet_context_application) {
+        undo->is_valid = 0;
+    }
+    else if (undo->is_valid && ack_state->lost_packet_number < wip_state->recovery_sequence) {
+        if (undo->nb_lost == 0) {
+            undo->first_lost = ack_state->lost_packet_number;
+        }
+        if (ack_state->lost_packet_number < undo->first_lost) {
+            undo->is_valid = 0;
+        }
+        else {
+            undo->nb_lost++;
+        }
+    }
 }
 
 /* The recovery state last 1 RTT, during which parameters will be frozen
@@ -165,11 +220,8 @@ static void wip_enter_recovery(picoquic_cnx_t * cnx,
     picoquic_wip_state_t* wip_state,
     uint64_t current_time)
 {
+    wip_save_undo(path_x, wip_state, notification);
     wip_state->recovery_sequence = picoquic_cc_get_sequence_number(cnx, path_x);
-    wip_state->previous_start_of_epoch = wip_state->start_of_epoch;
-    wip_state->previous_alg_state = wip_state->alg_state;
-    wip_state->previous_ssthresh = wip_state->ssthresh;
-    wip_state->previous_cwin = path_x->cwin;
     /* Update similar to new reno, but different beta */
     double W_prior = (double)path_x->cwin / (double)path_x->send_mtu;
     wip_state->W_max = W_prior;
@@ -196,7 +248,6 @@ static void wip_enter_recovery(picoquic_cnx_t * cnx,
             wip_state->ssthresh = UINT64_MAX;
             path_x->is_ssthresh_initialized = 0;
         }
-        wip_state->previous_start_of_epoch = wip_state->start_of_epoch;
         wip_state->start_of_epoch = current_time;
         wip_state->W_reno = PICOQUIC_CWIN_MINIMUM;
         path_x->cwin = PICOQUIC_CWIN_MINIMUM;
@@ -219,33 +270,36 @@ static void wip_enter_recovery(picoquic_cnx_t * cnx,
     }
 }
 
-/* On spurious repeat notification, restore the previous congestion control.
- * If the previous state was slow start, we get back to slow start with
- * exactly the initial parameters. Otherwise,
- * we assume that K is still valid -- we only update it after exiting recovery.
- * Set cwin to the value of W_max before the recovery event
- * Set W_max to W_max_last, i.e. the value before the recovery event
- * Set the epoch back to where it was, by computing the inverse of the
- * W_cubic formula */
+/* A packet declared lost was only late. Once this is true for all the losses that belong to
+ * the latest cut, restore the state from before the cut. Restoring recovery_sequence allows
+ * a real loss among the packets sent before the cut to cut the window again.
+ * Do nothing if the window has already grown back (RFC 9438, section 4.9.2). */
 static void wip_correct_spurious(picoquic_path_t* path_x,
     picoquic_wip_state_t* wip_state,
-    uint64_t current_time)
+    picoquic_per_ack_state_t* ack_state)
 {
-    if (wip_state->ssthresh != UINT64_MAX) {
-        wip_state->W_max = wip_state->W_last_max;
-        wip_state->start_of_epoch = wip_state->previous_start_of_epoch;
-        wip_state->alg_state = wip_state->previous_alg_state;
-        if (wip_state->alg_state != picoquic_wip_alg_slow_start) {
-            wip_enter_avoidance(wip_state, wip_state->previous_start_of_epoch);
-            double W_cubic = wip_W_cubic(wip_state, current_time);
-            wip_state->W_reno = W_cubic * (double)path_x->send_mtu;
-            wip_state->ssthresh = (uint64_t)(wip_state->W_max * PICOQUIC_WIP_BETA * (double)path_x->send_mtu);
-            path_x->cwin = (uint64_t)wip_state->W_reno;
+    picoquic_wip_undo_t* undo = &wip_state->undo;
+
+    if (undo->is_valid && ack_state->pc == picoquic_packet_context_application &&
+        ack_state->lost_packet_number >= undo->first_lost &&
+        ack_state->lost_packet_number < wip_state->recovery_sequence) {
+        if (undo->nb_lost > 1) {
+            undo->nb_lost--;
         }
         else {
-            wip_state->ssthresh = wip_state->previous_ssthresh;
-            path_x->cwin = wip_state->previous_cwin;
-            wip_state->W_reno = (double)wip_state->previous_cwin;
+            undo->is_valid = 0;
+            if (path_x->cwin < undo->cwin) {
+                wip_state->alg_state = undo->alg_state;
+                wip_state->recovery_sequence = undo->recovery_sequence;
+                wip_state->start_of_epoch = undo->start_of_epoch;
+                wip_state->ssthresh = undo->ssthresh;
+                wip_state->K = undo->K;
+                wip_state->W_max = undo->W_max;
+                wip_state->W_last_max = undo->W_last_max;
+                wip_state->W_reno = undo->W_reno;
+                path_x->cwin = undo->cwin;
+                path_x->is_ssthresh_initialized = (undo->ssthresh != UINT64_MAX);
+            }
         }
     }
 }
@@ -350,6 +404,7 @@ static void wip_notify(
                         }
                         break;
                 }
+                wip_count_loss_for_undo(wip_state, notification, ack_state);
                 break;
             case picoquic_congestion_notification_persistent_congestion:
                 /* Not filtered: if the losses of the same ACK entered recovery, keep their ssthresh and only collapse the window. */
@@ -362,8 +417,7 @@ static void wip_notify(
                 }
                 break;
             case picoquic_congestion_notification_spurious_repeat:
-                /* Reset CWIN based on ssthresh, not based on current value. */
-                wip_correct_spurious(path_x, wip_state, current_time);
+                wip_correct_spurious(path_x, wip_state, ack_state);
                 break;
             case picoquic_congestion_notification_rtt_measurement:
                 if (wip_state->alg_state == picoquic_wip_alg_slow_start &&
