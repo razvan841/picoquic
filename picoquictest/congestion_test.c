@@ -35,6 +35,8 @@
 #include "picoquic_fastcc.h"
 #include "picoquic_prague.h"
 #include "picoquic_c4.h"
+#include "picoquic_picocubic.h"
+#include "picoquic_wip.h"
 #include "cc_common.h"
 
 static test_api_stream_desc_t test_scenario_congestion[] = {
@@ -2022,6 +2024,131 @@ int cc_persistent_congestion_test(void)
         cc_persistent_congestion_small_window_test_one(picoquic_dcubic_algorithm) != 0) {
         DBG_PRINTF("%s", "Persistent congestion small window test fails");
         ret = -1;
+    }
+    return ret;
+}
+
+/* Undo of a window cut when packets declared lost turn out to be only late (RFC 9438, section 4.9.2).
+ * The algorithm is notified directly, so every case is a fixed sequence of events:
+ * 1. All the losses of a cut in congestion avoidance were late: the window must come back.
+ * 2. All the losses of a cut in slow start were late: back to slow start, with the same window.
+ * 3. Slow start overshoots, 40 packets are lost, and only one of them was late: the cut must stay.
+ * 4. The cut was caused by an ECN mark, and an unrelated packet turns out to be late: the cut must stay.
+ * 5. After case 1, packets sent before the cut are really lost: the window must be cut again.
+ * Each case prints the window before the cut, after it, and after the late packets arrived.
+ */
+typedef struct st_cc_undo_case_t {
+    char const* name;
+    int is_slow_start;
+    int is_ecn;
+    uint64_t lost_first;
+    uint64_t lost_last;
+    uint64_t late_first;
+    uint64_t late_last;
+    int is_undo_expected;
+    int is_real_loss_after;
+} cc_undo_case_t;
+
+static int cc_spurious_undo_test_one(picoquic_congestion_algorithm_t* ccalgo, cc_undo_case_t const* c)
+{
+    int ret = 0;
+    uint64_t simulated_time = 0;
+    uint64_t current_time = 1000000;
+    picoquic_quic_t* quic = NULL;
+    picoquic_cnx_t* cnx = NULL;
+
+    if (picoquic_test_set_minimal_cnx_with_time(&quic, &cnx, &simulated_time) != 0) {
+        ret = -1;
+    }
+    else {
+        picoquic_path_t* path_x = cnx->path[0];
+        uint64_t state_before = 0;
+        uint64_t state_after = 0;
+        uint64_t cc_param = 0;
+        uint64_t cwin_before;
+        uint64_t cwin_cut;
+        uint64_t cwin_after;
+
+        picoquic_set_congestion_algorithm(cnx, ccalgo);
+        cnx->cnx_state = picoquic_state_ready;
+        cnx->pkt_ctx[picoquic_packet_context_application].send_sequence = 100;
+        path_x->smoothed_rtt = 20000;
+        path_x->rtt_min = 20000;
+        path_x->cwin = 400000;
+        if (!c->is_slow_start) {
+            /* A seeded window moves the algorithm to congestion avoidance. */
+            picoquic_per_ack_state_t ack_state = { 0 };
+            ack_state.nb_bytes_acknowledged = path_x->cwin;
+            ccalgo->alg_notify(cnx, path_x, picoquic_congestion_notification_seed_cwin, &ack_state, current_time);
+        }
+        current_time += 100000;
+        ccalgo->alg_observe(path_x, &state_before, &cc_param);
+        cwin_before = path_x->cwin;
+
+        for (uint64_t pn = c->lost_first; pn <= c->lost_last; pn++) {
+            cc_persistent_congestion_notify(cnx, path_x, picoquic_congestion_notification_repeat, pn, 1440, current_time);
+        }
+        if (c->is_ecn) {
+            cc_persistent_congestion_notify(cnx, path_x, picoquic_congestion_notification_ecn_ec, 99, 0, current_time);
+        }
+        cwin_cut = path_x->cwin;
+
+        /* The late packets arrive a quarter RTT after the cut. */
+        current_time += 5000;
+        cnx->pkt_ctx[picoquic_packet_context_application].send_sequence = 120;
+        for (uint64_t pn = c->late_first; pn <= c->late_last; pn++) {
+            cc_persistent_congestion_notify(cnx, path_x, picoquic_congestion_notification_spurious_repeat, pn, 1440, current_time);
+        }
+        ccalgo->alg_observe(path_x, &state_after, &cc_param);
+        cwin_after = path_x->cwin;
+
+        if (cwin_cut >= cwin_before) {
+            DBG_PRINTF("%s, %s: no cut, the test is broken", ccalgo->congestion_algorithm_id, c->name);
+            ret = -1;
+        }
+        else if (c->is_undo_expected) {
+            ret = (cwin_after == cwin_before && state_after == state_before) ? 0 : -1;
+        }
+        else {
+            ret = (cwin_after <= cwin_cut && state_after != 0) ? 0 : -1;
+        }
+        if (ret == 0 && c->is_real_loss_after) {
+            for (uint64_t pn = 60; pn < 70; pn++) {
+                cc_persistent_congestion_notify(cnx, path_x, picoquic_congestion_notification_repeat, pn, 1440, current_time);
+            }
+            if (path_x->cwin >= cwin_before) {
+                DBG_PRINTF("%s, %s: real losses after the undo are ignored", ccalgo->congestion_algorithm_id, c->name);
+                ret = -1;
+            }
+        }
+        DBG_PRINTF("%-9s %-38s window %" PRIu64 " -> cut %" PRIu64 " -> late packets %" PRIu64 " (state %" PRIu64 " -> %" PRIu64 "), expected %s: %s",
+            ccalgo->congestion_algorithm_id, c->name, cwin_before, cwin_cut, cwin_after, state_before, state_after,
+            (c->is_undo_expected) ? "undo" : "no undo", (ret == 0) ? "ok" : "WRONG");
+    }
+
+    picoquic_test_delete_minimal_cnx(&quic, &cnx);
+    return ret;
+}
+
+int cc_spurious_undo_test(void)
+{
+    picoquic_congestion_algorithm_t* algos[] = { picoquic_cubic_algorithm, picoquic_picocubic_algorithm, picoquic_wip_algorithm };
+    /* name, slow start, ECN, lost packets, late packets, undo expected, real loss after */
+    cc_undo_case_t const cases[] = {
+        { "1. all late, congestion avoidance", 0, 0, 50, 54, 50, 54, 1, 0 },
+        { "2. all late, slow start", 1, 0, 50, 54, 50, 54, 1, 0 },
+        { "3. 40 lost, 1 late, slow start", 1, 0, 50, 89, 60, 60, 0, 0 },
+        { "4. ECN mark, unrelated late packet", 1, 1, 50, 50, 50, 50, 0, 0 },
+        { "5. as 1, then real losses", 0, 0, 50, 54, 50, 54, 1, 1 }
+    };
+    int ret = 0;
+
+    for (size_t i = 0; i < sizeof(algos) / sizeof(algos[0]); i++) {
+        for (size_t j = 0; j < sizeof(cases) / sizeof(cases[0]); j++) {
+            if (cc_spurious_undo_test_one(algos[i], &cases[j]) != 0) {
+                ret = -1;
+            }
+        }
     }
     return ret;
 }

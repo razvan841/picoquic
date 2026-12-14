@@ -619,6 +619,7 @@ int bbr_asym400_test(void);
 int cc_lost_feedback_ack_only_test(void);
 int cc_reset_gate_test(void);
 int cc_persistent_congestion_test(void);
+int cc_spurious_undo_test(void);
 int l4s_reno_test(void);
 int l4s_prague_test(void);
 int l4s_prague_updown_test(void);
