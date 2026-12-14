@@ -81,6 +81,7 @@ typedef struct st_picoquic_ns_spec_t {
     uint64_t l4s_max; /* if specified, specify the max buffer queuing for the link, in microseconds */
     picoquic_connection_id_t icid; /* if specified, set the ICID of connections. Last byte will be overwriten by connection number */
     char const* qlog_dir; /* if specified, set the qlog directory, and request qlog traces. */
+    uint64_t flow_control_max; /* if specified, initial max data of the clients, per connection and per stream, in bytes */
     /* The specification can either specify one of the preprogrammed link scenarios,
      * or provide an array of varylink items specifying the variations of the link.
      * If "vary_link==0", the simulation will use the specified scenario.

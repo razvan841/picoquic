@@ -587,6 +587,14 @@ picoquic_ns_ctx_t* picoquic_ns_create_ctx(picoquic_ns_spec_t* spec, FILE* err_fd
             picoquic_set_default_pmtud_policy(cc_ctx->q_ctx[1], picoquic_pmtud_delayed);
             /* Classic client groups only, so PQ capable servers do not send HRR */
             ret = picoquic_set_key_exchange(cc_ctx->q_ctx[1], PICOQUIC_GROUP_SECP256R1);
+            if (ret == 0 && spec->flow_control_max > 0) {
+                /* Limits on what the server can send before the client extends them */
+                if ((ret = picoquic_set_default_tp_value(cc_ctx->q_ctx[1],
+                    picoquic_tp_initial_max_data, spec->flow_control_max)) == 0) {
+                    ret = picoquic_set_default_tp_value(cc_ctx->q_ctx[1],
+                        picoquic_tp_initial_max_stream_data_bidi_local, spec->flow_control_max);
+                }
+            }
         }
         if (spec->qlog_dir != NULL) {
             for (int i = 0; ret == 0 && i < 2; i++) {
