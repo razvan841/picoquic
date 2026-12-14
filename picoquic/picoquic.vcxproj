@@ -206,6 +206,7 @@
     </ClCompile>
     <ClCompile Include="util.c" />
     <ClCompile Include="wip.c" />
+    <ClCompile Include="picocubic.c" />
     <ClCompile Include="winsockloop.c" />
   </ItemGroup>
   <ItemGroup>

@@ -27,6 +27,7 @@
 #include "picoquic_prague.h"
 #include "c4.h"
 #include "picoquic_wip.h"
+#include "picoquic_picocubic.h"
 
 
 /* Register a complete list of congestion control algorithms, which
@@ -34,8 +35,8 @@
 * and picoquic_create_and_configure().
  */
 
-picoquic_congestion_algorithm_t const* getter_test_cc_algo_list[9] = {
-    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+picoquic_congestion_algorithm_t const* getter_test_cc_algo_list[10] = {
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
 };
 
 void picoquic_register_all_congestion_control_algorithms(void)
@@ -49,5 +50,6 @@ void picoquic_register_all_congestion_control_algorithms(void)
     getter_test_cc_algo_list[6] = picoquic_bbr1_algorithm;
     getter_test_cc_algo_list[7] = c4_algorithm;
     getter_test_cc_algo_list[8] = picoquic_wip_algorithm;
-    picoquic_register_congestion_control_algorithms(getter_test_cc_algo_list, 9);
+    getter_test_cc_algo_list[9] = picoquic_picocubic_algorithm;
+    picoquic_register_congestion_control_algorithms(getter_test_cc_algo_list, 10);
 }
